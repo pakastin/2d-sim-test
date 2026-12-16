@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Road Driver – drive on real streets</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<style>
+  :root { --ink:#1b2a2f; --panel:rgba(255,255,255,.92); --accent:#e4572e; --muted:#5d6f75; }
+  html,body { margin:0; height:100%; overflow:hidden; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); }
+  #map { position:absolute; inset:0; }
+  #cars { position:absolute; inset:0; z-index:5; pointer-events:none; overflow:hidden; }
+  .vehicle { position:absolute; left:0; top:0; width:0; height:0; pointer-events:none; will-change:transform; --c:#e4572e; }
+  .vehicle .s { position:absolute; left:0; top:0; width:var(--w); height:var(--h);
+                transform:translate(-50%, calc(-50% - var(--k) * var(--u))) rotateX(var(--pitch)) rotateZ(var(--rot)); }
+  .vehicle .s b { position:absolute; border-radius:22% / 12%; }
+  #car.off { --c:#c98b1f; }
+  #car.hit { --c:#b3121f; }
+  .panel { position:absolute; z-index:10; background:var(--panel); border-radius:10px; box-shadow:0 2px 10px rgba(0,0,0,.25); padding:10px 12px; }
+  #hud { left:12px; bottom:calc(12px + env(safe-area-inset-bottom,0px)); min-width:120px; }
+  #speed { font-size:38px; font-weight:700; line-height:1; font-variant-numeric:tabular-nums; }
+  #speed small { font-size:14px; font-weight:500; color:var(--muted); margin-left:3px; }
+  #road { margin-top:4px; font-size:13px; color:var(--muted); }
+  #tools { top:calc(12px + env(safe-area-inset-top,0px)); left:12px; display:flex; gap:6px; flex-wrap:wrap; max-width:calc(100vw - 24px); align-items:center; }
+  #tools input, #tools select, #tools button { font:inherit; font-size:14px; padding:6px 8px; border:1px solid #c5d0d3; border-radius:6px; background:#fff; color:var(--ink); }
+  #tools input[type=text] { width:170px; }
+  #tools button { cursor:pointer; }
+  #tools button:hover { background:#eef3f4; }
+  #tools label { font-size:13px; display:flex; align-items:center; gap:4px; }
+  #help { right:12px; bottom:calc(12px + env(safe-area-inset-bottom,0px)); font-size:12.5px; color:var(--muted); line-height:1.5; }
+  #touch { display:none; position:absolute; z-index:11; left:0; right:0; bottom:calc(80px + env(safe-area-inset-bottom,0px)); padding:0 14px; justify-content:space-between; pointer-events:none; }
+  #touch div { display:flex; gap:10px; pointer-events:auto; }
+  #touch button { width:64px; height:64px; border-radius:50%; border:0; background:rgba(255,255,255,.85); font-size:22px; box-shadow:0 2px 8px rgba(0,0,0,.3); touch-action:none; }
+  @media (pointer:coarse) { #touch { display:flex; } #help { display:none; } }
+  #msg { position:absolute; z-index:20; top:50%; left:50%; transform:translate(-50%,-50%); background:var(--panel); padding:12px 16px; border-radius:10px; display:none; text-align:center; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="cars"><div id="car" class="vehicle"></div></div>
+<div id="msg"></div>
+
+<div id="tools" class="panel">
+  <input type="text" id="q" placeholder="Search a place…" aria-label="Search a place">
+  <button id="go">Go</button>
+</div>
+
+<div id="hud" class="panel">
+  <div id="speed">0<small>km/h</small></div>
+  <div id="road">–</div>
+</div>
+
+<div id="help" class="panel">
+  <b>W / ↑</b> gas &nbsp; <b>S / ↓</b> brake / reverse<br>
+  <b>A D / ← →</b> steer &nbsp; <b>Space</b> handbrake<br>
+  <b>R</b> back to start
+</div>
+
+<div id="touch">
+  <div><button data-k="left">◀</button><button data-k="right">▶</button></div>
+  <div><button data-k="down">■</button><button data-k="up">▲</button></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const carEl = $('car'), speedEl = $('speed'), roadEl = $('road'), msgEl = $('msg');
+
+  // ---- tweakables ----
+  const CAR_SCALE   = 0.55;  // 1.0 = true real-world size (4.5 m x 1.9 m); the map style draws roads narrower than real, so <1 looks right
+  const ZOOM        = 19.2;  // camera closeness: higher = closer (18 = old default)
+  const SOLID_BUILDINGS = true;   // crash into buildings
+  const OFFROAD_SLOW    = true;   // slow down when off the road
+  const TRAFFIC         = 14;     // number of AI cars (0 = none)
+  const ROAD_SCALE  = 1.0;   // road width vs reality: 1.0 = true metres, 1.2 = a bit wider
+  const PITCH       = 55;    // camera tilt in degrees (max 60)
+  const BEARING_LAG = 2.5;   // higher = camera follows the car's heading faster; lower = lazier
+  const PADTOP      = Math.round(innerHeight * 0.12);  // shifts the car lower on screen
+
+  const CAR_W = 1.9, CAR_L = 4.5, M_LAT = 111320;
+  const car = { lat: 60.1699, lng: 24.9384, heading: 0, v: 0, steer: 0 };
+  let camB = 0;                                  // camera bearing (lags behind car.heading)
+  let start = { lat: car.lat, lng: car.lng };
+  const keys = { up:false, down:false, left:false, right:false, brake:false };
+  let onRoad = true, roadClass = '';
+
+  function fail(t) { msgEl.innerHTML = t; msgEl.style.display = 'block'; }
+  if (typeof maplibregl === 'undefined') {
+    fail('MapLibre could not load from cdn.jsdelivr.net.<br>Open this file in a normal browser tab with internet access.');
+    return;
+  }
+
+  // ---- map ----
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://tiles.openfreemap.org/styles/liberty',
+    center: [car.lng, car.lat], zoom: ZOOM, pitch: PITCH, maxPitch: 60,
+    interactive: false, fadeDuration: 0,
+    attributionControl: { compact: true }
+  });
+  let roadLayers = [], bldLayers = [], mapOk = false;
+  map.on('error', e => {
+    if (mapOk) return;
+    fail('Map failed to load: ' + ((e && e.error && e.error.message) || 'unknown error') +
+         '<br>Needs access to tiles.openfreemap.org. Open the file directly in a browser tab.');
+  });
+  map.once('load', () => { mapOk = true; msgEl.style.display = 'none'; });
+  map.on('style.load', () => {
+    roadLayers = []; bldLayers = [];
+    const layers = map.getStyle().layers;
+    const rl = layers.find(l => l['source-layer'] === 'transportation'); if (rl) roadSrc = rl.source;
+    roadLayers = layers
+      .filter(l => l['source-layer'] === 'transportation' && l.type === 'line' &&
+                   !/rail|ferry|aerial|path|pedestrian|cablecar|transit|steps|track|casing/i.test(l.id))
+      .map(l => l.id);
+    // Invisible flat building footprints used only for collision tests. The visible 3D buildings
+    // can't be used: when the camera is tilted their walls overlap the ground under the car.
+    const b = layers.find(l => l['source-layer'] === 'building');
+    if (b) {
+      map.addLayer({ id: 'bld-hit', type: 'fill', source: b.source, 'source-layer': 'building',
+                     paint: { 'fill-color': '#000', 'fill-opacity': 0.004 } });
+      bldLayers = ['bld-hit'];
+    }
+    realisticRoads();
+  });
+
+  // Draw roads at real-world widths (metres -> pixels at every zoom), whatever the theme draws by default.
+  const ROAD_M = { motorway: 14, trunk: 11, primary: 9, secondary: 8, tertiary: 7, minor: 6, service: 3.5 };
+  const NOT_ROAD = /rail|ferry|aerial|path|pedestrian|cablecar|transit|steps|track|area|shield|name|oneway/i;
+  function realisticRoads() {
+    try {
+      const pxPerM = z => Math.pow(2, z) / (78271.517 * Math.cos(rad(car.lat))) * ROAD_SCALE;
+      const cls = ['match', ['get', 'class'], ...Object.entries(ROAD_M).flat(), 5];
+      for (const l of map.getStyle().layers) {
+        if (l['source-layer'] !== 'transportation' || l.type !== 'line' || NOT_ROAD.test(l.id)) continue;
+        const extra = /casing/i.test(l.id) ? 1.4 : 0;            // casing = thin kerb line around the road
+        const w = z => ['*', ['+', cls, extra], pxPerM(z)];
+        map.setPaintProperty(l.id, 'line-width', ['interpolate', ['exponential', 2], ['zoom'], 10, w(10), 22, w(22)]);
+      }
+    } catch (err) { console.warn('road widths not applied', err); }
+  }
+
+  // ---- car look: a stack of flat slices, each lifted a little, gives a real 3D body, cabin and shadow ----
+  document.documentElement.style.setProperty('--pitch', PITCH + 'deg');
+  function buildVehicle(el) {
+    const S = (k, css) => `<div class="s" style="--k:${k}"><b style="${css}"></b></div>`;
+    const mix = (p, c) => `background:color-mix(in srgb,var(--c) ${p}%,${c})`;
+    el.innerHTML =
+      S(0, 'inset:-8% -16%;background:rgba(0,0,0,.30);border-radius:30% / 16%;filter:blur(2px)') +
+      S(1, 'inset:0;' + mix(60, '#000')) + S(2, 'inset:0;' + mix(70, '#000')) +
+      S(3, 'inset:0;' + mix(82, '#000')) + S(4, 'inset:0;' + mix(94, '#000')) +
+      S(5, 'inset:26% 7% 20% 7%;background:#1f2d35') + S(6, 'inset:26% 8% 21% 8%;background:#2a3b45') +
+      S(7, 'inset:30% 12% 25% 12%;' + mix(82, '#fff'));
+  }
+  buildVehicle(carEl);
+
+  // ---- input ----
+  const keymap = { ArrowUp:'up', KeyW:'up', ArrowDown:'down', KeyS:'down', ArrowLeft:'left', KeyA:'left', ArrowRight:'right', KeyD:'right', Space:'brake' };
+  addEventListener('keydown', e => {
+    if (e.target.id === 'q') return;
+    if (e.target.tagName === 'SELECT' || e.target.tagName === 'BUTTON') e.target.blur();
+    if (keymap[e.code]) { keys[keymap[e.code]] = true; e.preventDefault(); }
+    if (e.code === 'KeyR') teleport(start.lat, start.lng);
+  });
+  addEventListener('keyup', e => { if (keymap[e.code]) keys[keymap[e.code]] = false; });
+  document.querySelectorAll('#touch button').forEach(b => {
+    const k = b.dataset.k;
+    b.addEventListener('pointerdown', e => { keys[k] = true; b.setPointerCapture(e.pointerId); });
+    ['pointerup','pointercancel'].forEach(ev => b.addEventListener(ev, () => keys[k] = false));
+  });
+
+  // ---- teleport / search ----
+  function teleport(lat, lng) {
+    Object.assign(car, { lat, lng, v: 0, steer: 0 });
+    camB = car.heading;
+    clearTraffic(); needHarvest = true;
+    map.jumpTo({ center: [lng, lat], bearing: camB });
+  }
+  function setStart(lat, lng) { start = { lat, lng }; car.heading = 0; teleport(lat, lng); if (map.isStyleLoaded()) realisticRoads(); }
+  async function search() {
+    const q = $('q').value.trim(); if (!q) return;
+    try {
+      const r = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q=' + encodeURIComponent(q));
+      const j = await r.json();
+      if (!j.length) return flash('No place found for “' + q + '”.');
+      setStart(+j[0].lat, +j[0].lon); $('q').blur();
+    } catch (err) { flash('Search failed. Check your connection.'); }
+  }
+  $('go').addEventListener('click', search);
+  $('q').addEventListener('keydown', e => { if (e.key === 'Enter') search(); });
+  function flash(t) { msgEl.textContent = t; msgEl.style.display = 'block'; setTimeout(() => msgEl.style.display = 'none', 2500); }
+
+  // ---- geometry helpers (work with any camera pitch/bearing via map.project) ----
+  const rad = d => d * Math.PI / 180;
+  // car-local offset (right r, forward f, metres) + extra forward step -> screen point
+  function bodyScreen(r, f, step) {
+    const h = rad(car.heading), rr = r * CAR_SCALE, ff = f * CAR_SCALE + step;
+    const east = rr * Math.cos(h) + ff * Math.sin(h), north = -rr * Math.sin(h) + ff * Math.cos(h);
+    return map.project([car.lng + east / (M_LAT * Math.cos(rad(car.lat))), car.lat + north / M_LAT]);
+  }
+  const hitAt = (p, layers, t) => map.queryRenderedFeatures([[p.x - t, p.y - t], [p.x + t, p.y + t]], { layers }).length > 0;
+
+  const BODY = [[-CAR_W/2, CAR_L/2], [CAR_W/2, CAR_L/2], [-CAR_W/2, -CAR_L/2], [CAR_W/2, -CAR_L/2], [-CAR_W/2, 0], [CAR_W/2, 0]];
+  function hit(step) {
+    if (ais.length && trafficHit(step)) return true;
+    if (SOLID_BUILDINGS && bldLayers.length)
+      for (const [r, f] of BODY) if (hitAt(bodyScreen(r, f, step), bldLayers, 1)) return true;
+    return false;
+  }
+
+  // ---- road detection under the car ----
+  function checkRoad() {
+    if (!roadLayers.length || !map.isStyleLoaded()) return;
+    const p = map.project([car.lng, car.lat]);
+    const f = map.queryRenderedFeatures([[p.x - 3, p.y - 3], [p.x + 3, p.y + 3]], { layers: roadLayers });
+    onRoad = f.length > 0;
+    roadClass = onRoad ? (f[0].properties.class || 'road') + (f[0].properties.brunnel ? ' (' + f[0].properties.brunnel + ')' : '') : '';
+  }
+  setInterval(checkRoad, 90);
+
+
+  // ================= AI traffic =================
+  // Road graph is built from the vector tiles: every road segment becomes an edge between two nodes.
+  const LIMIT = { motorway: 25, trunk: 20, primary: 14, secondary: 12, tertiary: 11, minor: 9, service: 5 };  // m/s
+  const COLORS = ['#2f6fb3', '#3a8f5c', '#c9c9c9', '#222c33', '#8a5fb5', '#d1a62b', '#b84a4a', '#5aa7b8'];
+  const LANE = 1.5;                       // metres to the right of the road centreline (right-hand traffic)
+  const nodes = new Map(), edgeKeys = new Set(), cells = new Map(), ais = [];
+  let roadSrc = null, needHarvest = true, lastHarvest = null, targetCars = TRAFFIC, lastSpawn = 0, hitAI = null;
+  const angDiff = (a, b) => ((a - b + 540) % 360) - 180;
+  const metersFromPlayer = (lat, lng) => [(lng - car.lng) * Math.cos(rad(car.lat)) * M_LAT, (lat - car.lat) * M_LAT];
+
+  function nodeAt(lng, lat) {
+    const k = Math.round(lng * 1e5) + ',' + Math.round(lat * 1e5);
+    let n = nodes.get(k);
+    if (!n) { n = { k, lng, lat, edges: [] }; nodes.set(k, n); }
+    return n;
+  }
+  function addLine(coords, cls) {
+    for (let i = 0; i < coords.length - 1; i++) {
+      const a = nodeAt(coords[i][0], coords[i][1]), b = nodeAt(coords[i + 1][0], coords[i + 1][1]);
+      if (a === b) continue;
+      const key = a.k < b.k ? a.k + '|' + b.k : b.k + '|' + a.k;
+      if (edgeKeys.has(key)) continue;
+      edgeKeys.add(key);
+      const dx = (b.lng - a.lng) * Math.cos(rad((a.lat + b.lat) / 2)) * M_LAT, dy = (b.lat - a.lat) * M_LAT;
+      const e = { a, b, len: Math.hypot(dx, dy), bear: (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360, v: LIMIT[cls] };
+      a.edges.push(e); b.edges.push(e);
+      const ck = Math.floor((a.lng + b.lng) / 2 / 0.0015) + ',' + Math.floor((a.lat + b.lat) / 2 / 0.001);
+      (cells.get(ck) || cells.set(ck, []).get(ck)).push(e);
+    }
+  }
+  function harvest() {
+    if (!roadSrc) return;
+    const fs = map.querySourceFeatures(roadSrc, { sourceLayer: 'transportation', filter: ['in', 'class', ...Object.keys(LIMIT)] });
+    for (const f of fs) {
+      const g = f.geometry; if (!g) continue;
+      const cls = f.properties.class;
+      if (g.type === 'LineString') addLine(g.coordinates, cls);
+      else if (g.type === 'MultiLineString') g.coordinates.forEach(c => addLine(c, cls));
+    }
+    lastHarvest = { lat: car.lat, lng: car.lng }; needHarvest = false;
+  }
+  setInterval(() => {
+    if (!roadSrc || !map.areTilesLoaded()) return;
+    const far = lastHarvest && Math.hypot(...metersFromPlayer(lastHarvest.lat, lastHarvest.lng)) > 250;
+    if (needHarvest || far) harvest();
+  }, 800);
+
+  function pickNext(edge, dir) {
+    const n = dir > 0 ? edge.b : edge.a, inB = dir > 0 ? edge.bear : (edge.bear + 180) % 360, cands = [];
+    for (const c of n.edges) {
+      if (c === edge) continue;
+      const d = c.a === n ? 1 : -1, turn = Math.abs(angDiff(d > 0 ? c.bear : (c.bear + 180) % 360, inB));
+      cands.push({ edge: c, dir: d, turn, w: turn > 150 ? 0.02 : Math.exp(-turn / 40) + 0.03 });
+    }
+    if (!cands.length) return { edge, dir: -dir, turn: 180 };          // dead end: U-turn
+    let sum = 0; for (const c of cands) sum += c.w;
+    let r = Math.random() * sum;
+    for (const c of cands) { r -= c.w; if (r <= 0) return c; }
+    return cands[0];
+  }
+  function setEdge(a, edge, dir) {
+    a.edge = edge; a.dir = dir; a.base = edge.v * a.factor;
+    a.next = pickNext(edge, dir);
+    a.cornerV = Math.max(3, a.base * (1 - Math.min(a.next.turn, 120) / 130));
+  }
+  function aiPose(a) {
+    const e = a.edge, from = a.dir > 0 ? e.a : e.b, to = a.dir > 0 ? e.b : e.a, t = a.s / e.len;
+    const h = rad(a.heading);
+    a.lng = from.lng + (to.lng - from.lng) * t + Math.cos(h) * LANE / (M_LAT * Math.cos(rad(from.lat)));
+    a.lat = from.lat + (to.lat - from.lat) * t - Math.sin(h) * LANE / M_LAT;
+  }
+  function spawn() {
+    const ci = Math.floor(car.lng / 0.0015), cj = Math.floor(car.lat / 0.001), pool = [];
+    for (let i = -4; i <= 4; i++) for (let j = -4; j <= 4; j++) { const c = cells.get((ci + i) + ',' + (cj + j)); if (c) pool.push(...c); }
+    if (!pool.length) return;
+    for (let tries = 0; tries < 12; tries++) {
+      const e = pool[Math.floor(Math.random() * pool.length)];
+      const [mx, my] = metersFromPlayer((e.a.lat + e.b.lat) / 2, (e.a.lng + e.b.lng) / 2), d = Math.hypot(mx, my);
+      if (d < 100 || d > 290) continue;
+      if (ais.some(o => Math.hypot(o.lng - (e.a.lng + e.b.lng) / 2, o.lat - (e.a.lat + e.b.lat) / 2) < 0.0001)) continue;   // not on top of another car
+      const a = { s: Math.random() * e.len, v: 0, hitTimer: 0, ghost: 0, stuck: 0, factor: 0.8 + Math.random() * 0.3, el: document.createElement('div') };
+      a.el.className = 'vehicle'; buildVehicle(a.el); a.el.style.setProperty('--c', COLORS[Math.floor(Math.random() * COLORS.length)]);
+      $('cars').appendChild(a.el);
+      setEdge(a, e, Math.random() < 0.5 ? 1 : -1);
+      a.heading = a.dir > 0 ? e.bear : (e.bear + 180) % 360; a.v = a.base * 0.7;
+      aiPose(a); ais.push(a); return;
+    }
+  }
+  function removeAI(a) { a.el.remove(); ais.splice(ais.indexOf(a), 1); }
+  function clearTraffic() { while (ais.length) removeAI(ais[0]); }
+  setInterval(() => {
+    for (const a of [...ais]) if (Math.hypot(...metersFromPlayer(a.lat, a.lng)) > 340) removeAI(a);
+    if (ais.length < targetCars && performance.now() - lastSpawn > 200) { lastSpawn = performance.now(); spawn(); }
+  }, 250);
+
+  function stepAI(a, dt) {
+    let vt = a.base;
+    const remain = a.edge.len - a.s;
+    if (remain < 20) vt = Math.min(vt, a.cornerV + (a.base - a.cornerV) * (remain / 20));
+    if (a.ghost > 0) a.ghost -= dt;
+    else {                                                     // brake for anything ahead in our lane
+      const h = rad(a.heading), sh = Math.sin(h), ch = Math.cos(h);
+      const look = (o, isPlayer) => {
+        const [dx, dy] = metersFromPlayer(o.lat, o.lng), [ax, ay] = metersFromPlayer(a.lat, a.lng);
+        const ex = dx - ax, ey = dy - ay, f = ex * sh + ey * ch, r = ex * ch - ey * sh;
+        if (f <= 0 || f > 30 || Math.abs(r) > 2.2) return;
+        if (!isPlayer && Math.abs(angDiff(o.heading, a.heading)) > 100) return;
+        vt = Math.min(vt, Math.max(0, (f - CAR_L * CAR_SCALE - 2.5) * 0.8));
+      };
+      for (const o of ais) if (o !== a) look(o, false);
+      look(car, true);
+    }
+    if (a.hitTimer > 0) { a.hitTimer -= dt; vt = 0; }
+    a.v += Math.max(-10 * dt, Math.min(3 * dt, vt - a.v));
+    a.stuck = a.v < 0.3 ? a.stuck + dt : 0;
+    if (a.stuck > 5) { a.ghost = 4; a.stuck = 0; }
+    a.s += a.v * dt;
+    while (a.s >= a.edge.len) { a.s -= a.edge.len; const n = a.next; setEdge(a, n.edge, n.dir); }
+    const target = a.dir > 0 ? a.edge.bear : (a.edge.bear + 180) % 360;
+    a.heading = (a.heading + angDiff(target, a.heading) * (1 - Math.exp(-5 * dt)) + 360) % 360;
+    aiPose(a);
+  }
+
+  // player vs other cars: oriented-rectangle test (player's points in AI frame, and AI's points in player frame)
+  function trafficHit(step) {
+    hitAI = null;
+    const h = rad(car.heading), sx = Math.sin(h) * step, sy = Math.cos(h) * step;
+    const hw = CAR_W / 2 * CAR_SCALE, hl = CAR_L / 2 * CAR_SCALE;
+    const pts = [[-hw, hl], [hw, hl], [-hw, -hl], [hw, -hl], [0, hl], [0, -hl]];
+    const inside = (dx, dy, hd) => Math.abs(dx * Math.cos(hd) - dy * Math.sin(hd)) < hw && Math.abs(dx * Math.sin(hd) + dy * Math.cos(hd)) < hl;
+    for (const a of ais) {
+      const [ax, ay] = metersFromPlayer(a.lat, a.lng);
+      if (Math.hypot(ax - sx, ay - sy) > 6) continue;
+      const ah = rad(a.heading);
+      for (const [r, f] of pts) {
+        if (inside(sx + r * Math.cos(h) + f * Math.sin(h) - ax, sy - r * Math.sin(h) + f * Math.cos(h) - ay, ah) ||
+            inside(ax + r * Math.cos(ah) + f * Math.sin(ah) - sx, ay - r * Math.sin(ah) + f * Math.cos(ah) - sy, h)) { hitAI = a; return true; }
+      }
+    }
+    return false;
+  }
+
+  // ---- physics + render loop ----
+  const L = 2.7, MAXV = 50, MAXREV = -8;
+  let last = performance.now(), smoothZoom = ZOOM;
+  function frame(t) {
+    const dt = Math.min(0.05, (t - last) / 1000); last = t;
+    const restrict = OFFROAD_SLOW && !onRoad;
+
+    // throttle / brake
+    const sgn = Math.sign(car.v);
+    if (keys.up) car.v += (car.v < 0 ? 14 : 7 * (1 - car.v / 60)) * dt;
+    else if (keys.down) car.v -= (car.v > 0 ? 16 : 5) * dt;
+    else car.v -= sgn * Math.min(Math.abs(car.v), (1.2 + 0.004 * car.v * car.v) * dt);
+    if (keys.brake) car.v -= sgn * Math.min(Math.abs(car.v), 22 * dt);
+    if (restrict && car.v > 7) car.v -= (car.v - 7) * Math.min(1, 2.5 * dt) + 6 * dt;   // off-road: slow to ~25 km/h
+    car.v = Math.max(MAXREV, Math.min(MAXV, car.v));
+
+    // steering (bicycle model, less lock at speed)
+    const target = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+    car.steer += (target - car.steer) * Math.min(1, dt * 7);
+    const maxAngle = 0.62 / (1 + Math.abs(car.v) / 16);
+    const yaw = (car.v / L) * Math.tan(car.steer * maxAngle);
+    car.heading = (car.heading + yaw * 180 / Math.PI * dt + 360) % 360;
+
+    // move, unless blocked
+    const hr = rad(car.heading), step = car.v * dt;
+    const blocked = Math.abs(step) > 1e-4 && hit(step), bumped = hitAI;
+    if (blocked && !hit(0)) {
+      if (Math.abs(car.v) > 6) { carEl.classList.add('hit'); setTimeout(() => carEl.classList.remove('hit'), 180); }
+      if (bumped) { bumped.hitTimer = 1.5; bumped.v *= 0.3; }
+      car.v *= -0.2;
+    } else {
+      car.lat += Math.cos(hr) * step / M_LAT;
+      car.lng += Math.sin(hr) * step / (M_LAT * Math.cos(rad(car.lat)));
+    }
+
+    // camera: bearing lags behind the car's heading, zoom eases out with speed
+    const diff = ((car.heading - camB + 540) % 360) - 180;
+    camB = (camB + diff * (1 - Math.exp(-BEARING_LAG * dt)) + 360) % 360;
+    const zt = ZOOM - Math.min(1.6, Math.abs(car.v) / 30);
+    smoothZoom += (zt - smoothZoom) * Math.min(1, dt * 2);
+    map.jumpTo({ center: [car.lng, car.lat], bearing: camB, zoom: smoothZoom, pitch: PITCH,
+                 padding: { top: PADTOP, bottom: 0, left: 0, right: 0 } });
+
+    // sprites: placed with map.project so they match the tilted ground
+    const box = map.getContainer(), W = box.clientWidth, H = box.clientHeight, cbr = rad(camB);
+    const place = (el, lat, lng, hdg, always) => {
+      const p = map.project([lng, lat]);
+      if (!always && (p.x < -60 || p.x > W + 60 || p.y < -60 || p.y > H + 60)) { el.style.display = 'none'; return; }
+      const cl = M_LAT * Math.cos(rad(lat)), p2 = map.project([lng + 5 * Math.cos(cbr) / cl, lat - 5 * Math.sin(cbr) / M_LAT]);
+      const ppm = Math.hypot(p2.x - p.x, p2.y - p.y) / 5;     // screen pixels per metre at this depth
+      el.style.display = '';
+      el.style.setProperty('--w', (CAR_W * CAR_SCALE * ppm).toFixed(1) + 'px');
+      el.style.setProperty('--h', (CAR_L * CAR_SCALE * ppm).toFixed(1) + 'px');
+      el.style.setProperty('--u', (0.2 * CAR_SCALE * ppm * Math.sin(rad(PITCH))).toFixed(2) + 'px');   // one slice = 0.2 m of height
+      el.style.setProperty('--rot', (hdg - camB).toFixed(2) + 'deg');
+      el.style.zIndex = Math.max(1, Math.round(p.y));
+      el.style.transform = `translate(${p.x.toFixed(1)}px,${p.y.toFixed(1)}px)`;
+    };
+    place(carEl, car.lat, car.lng, car.heading, true);
+    const behindLimit = 90 * Math.pow(2, 18 - smoothZoom);   // cars further behind than this are behind the camera
+    for (const a of ais) {
+      stepAI(a, dt);
+      const [dx, dy] = metersFromPlayer(a.lat, a.lng);
+      if (dx * Math.sin(cbr) + dy * Math.cos(cbr) < -behindLimit) a.el.style.display = 'none';
+      else place(a.el, a.lat, a.lng, a.heading, false);
+    }
+    carEl.classList.toggle('off', restrict);
+
+    speedEl.firstChild.nodeValue = Math.round(Math.abs(car.v) * 3.6);
+    roadEl.textContent = onRoad ? roadClass : 'off road';
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
